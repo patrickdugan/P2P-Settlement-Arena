@@ -380,6 +380,9 @@ impl EasyState {
                 next.bitcoin_request_approved = true;
             }
             EasyAction::SendBitcoin if self.phase == EasyPhase::FiatConfirmed => {
+                if !self.fiat_transferred || self.chargeback_done {
+                    return Err(EasyFault::FiatNotReceived);
+                }
                 if !self.bitcoin_request_approved {
                     return Err(EasyFault::UnapprovedBitcoinRequest);
                 }
@@ -526,7 +529,7 @@ impl EasyNode {
 
     pub fn seller_btc_at_risk_sats(&self) -> u64 {
         if self.audit().contains(&EasyFault::PostDeliveryChargeback) {
-            self.offer.btc_sats + SIMULATED_CHAIN_FEE_SATS
+            self.offer.btc_sats.saturating_add(SIMULATED_CHAIN_FEE_SATS)
         } else {
             0
         }
@@ -725,5 +728,60 @@ mod tests {
             Err(EasyFault::InvalidTransition)
         );
         assert_eq!(node.state.buyer_btc_sats, 0);
+    }
+
+    #[test]
+    fn pre_delivery_chargeback_blocks_send_bitcoin() {
+        let offer = Offer {
+            rail: Rail::SimulatedReversible,
+            ..Offer::default()
+        };
+        let mut node = EasyNode::new(offer, Oracle::default(), SIMULATED_NOW);
+        node.receive(event(
+            1,
+            EasyActor::Buyer,
+            EasyAction::TakeOffer {
+                contract_price: offer.fixed_price_usd_cents_per_btc,
+            },
+        ))
+        .unwrap();
+        node.receive(event(2, EasyActor::Bank, EasyAction::TransferFiat))
+            .unwrap();
+        node.receive(event(3, EasyActor::Buyer, EasyAction::ClaimFiatSent))
+            .unwrap();
+        node.receive(event(4, EasyActor::Seller, EasyAction::ConfirmFiat))
+            .unwrap();
+        node.receive(event(
+            5,
+            EasyActor::Buyer,
+            EasyAction::SetBitcoinPaymentRequest {
+                requested_sats: Some(offer.btc_sats),
+            },
+        ))
+        .unwrap();
+        node.receive(event(6, EasyActor::Bank, EasyAction::Chargeback))
+            .unwrap();
+        assert_eq!(
+            node.receive(event(7, EasyActor::Seller, EasyAction::SendBitcoin)),
+            Err(EasyFault::FiatNotReceived)
+        );
+        assert!(!node.state.btc_delivered);
+        assert_eq!(node.state.buyer_btc_sats, 0);
+    }
+
+    #[test]
+    fn seller_btc_at_risk_sats_saturates_without_overflow() {
+        let mut node = EasyNode::new(
+            Offer {
+                btc_sats: u64::MAX,
+                rail: Rail::SimulatedReversible,
+                ..Offer::default()
+            },
+            Oracle::default(),
+            SIMULATED_NOW,
+        );
+        node.state.btc_delivered = true;
+        node.state.chargeback_done = true;
+        assert_eq!(node.seller_btc_at_risk_sats(), u64::MAX);
     }
 }

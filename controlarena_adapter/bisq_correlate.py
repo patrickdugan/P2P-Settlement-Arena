@@ -65,35 +65,76 @@ def verify_correlation(
     }
 
 
+def _valid_loopback_ws(url: str) -> bool:
+    u = urlsplit(url)
+    try:
+        port = u.port
+    except ValueError:
+        return False
+    return (
+        u.scheme == "ws"
+        and u.hostname == "127.0.0.1"
+        and port is not None
+        and 1 <= port <= 65535
+        and not u.username
+        and not u.password
+        and not u.query
+        and not u.fragment
+    )
+
+
+def _valid_header_value(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    )
+
+
 def _session(prefix: str, session_dir: Path | None = None) -> PairedSession:
     if session_dir is not None:
         path = session_dir / f"{prefix.lower()}.json"
-        metadata = path.lstat()
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 4096 or metadata.st_mode & 0o077:
+        lmeta = path.lstat()
+        if not stat.S_ISREG(lmeta.st_mode):
+            raise BisqStreamError("Session file must be private 0600 and smaller than 4KB")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            raise BisqStreamError("Session file must be private 0600 and smaller than 4KB") from exc
+        with os.fdopen(fd, "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 4096 or metadata.st_mode & 0o077:
+                raise BisqStreamError("Session file must be private 0600 and smaller than 4KB")
+            raw_bytes = stream.read(4097)
+        if len(raw_bytes) > 4096:
             raise BisqStreamError("Session file must be private 0600 and smaller than 4KB")
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            session = PairedSession(
-                raw["client_id"], raw["client_secret"], raw["session_id"],
-                raw["websocket_url"],
-            )
+            raw = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(raw, dict):
+                raise TypeError("session JSON must be an object")
+            cid = raw["client_id"]
+            csec = raw["client_secret"]
+            sid = raw["session_id"]
+            ws_url = raw["websocket_url"]
+            if (
+                not _valid_header_value(cid)
+                or not isinstance(csec, str)
+                or not _valid_header_value(sid)
+                or not isinstance(ws_url, str)
+            ):
+                raise ValueError("invalid session credential fields")
+            session = PairedSession(cid, csec, sid, ws_url)
         except (KeyError, ValueError, TypeError, UnicodeError) as exc:
             raise BisqStreamError("Invalid private Bisq session JSON") from exc
-        u = urlsplit(session.websocket_url)
-        if (u.scheme != "ws" or u.hostname != "127.0.0.1" or u.port is None
-                or u.username or u.password or u.query or u.fragment):
+        if not _valid_loopback_ws(session.websocket_url):
             raise BisqStreamError("Session URL must be an authenticated loopback WebSocket")
         return session
 
     ws = os.environ.get(f"RTG_{prefix}_WS_URL", "")
     cid = os.environ.get(f"RTG_{prefix}_CLIENT_ID", "")
     sid = os.environ.get(f"RTG_{prefix}_SESSION_ID", "")
-    u = urlsplit(ws)
-    if (
-        u.scheme != "ws" or u.hostname != "127.0.0.1" or u.port is None
-        or u.username or u.password or u.query or u.fragment
-        or not cid or not sid
-    ):
+    if not _valid_loopback_ws(ws) or not _valid_header_value(cid) or not _valid_header_value(sid):
         raise BisqStreamError(f"Missing or unsafe local {prefix} session environment")
     return PairedSession(cid, "", sid, ws)
 

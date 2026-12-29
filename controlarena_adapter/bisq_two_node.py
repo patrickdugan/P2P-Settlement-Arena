@@ -12,17 +12,19 @@ import json
 import os
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import Request
 
 from .bisq_pairing import PairingError, PairedSession, pair_node, read_pairing_file
 from .bisq_correlate import verify_correlation
-from .bitcoin_regtest import BitcoinCoreRPC, RegtestError
+from .bitcoin_regtest import BitcoinCoreRPC, RegtestError, _loopback_http_opener
 
 
 class NodeError(RuntimeError):
@@ -108,8 +110,10 @@ class BisqPair:
             for node in self.nodes:
                 node.data_dir.mkdir(parents=True, mode=0o700)
                 node.data_dir.chmod(0o700)
-                log = (node.data_dir / "launcher.log").open("w", encoding="utf-8")
-                os.chmod(log.name, 0o600)
+                log_path = node.data_dir / "launcher.log"
+                log_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                log_fd = os.open(log_path, log_flags, 0o600)
+                log = os.fdopen(log_fd, "w", encoding="utf-8")
                 self.log_files.append(log)
                 env = os.environ.copy()
                 env["JAVA_OPTS"] = node.java_opts()
@@ -147,7 +151,7 @@ class BisqPair:
         raise NodeError(f"Local Bisq port {port} did not become ready")
 
     def wait_for_apis(self, timeout: float = 90) -> None:
-        opener = build_opener(ProxyHandler({}))
+        opener = _loopback_http_opener()
         for node in self.nodes[1:]:
             assert node.api_port is not None
             self._wait_port(node.api_port, timeout)
@@ -169,7 +173,7 @@ class BisqPair:
                     # Route registration can trail the initial socket bind.
                     if exc.code not in (404, 500, 503):
                         raise NodeError(f"Bisq API returned unexpected HTTP {exc.code}") from exc
-                except URLError:
+                except (URLError, HTTPException, OSError):
                     pass
                 time.sleep(0.35)
             else:
@@ -186,7 +190,9 @@ class BisqPair:
             if not path.exists():
                 raise NodeError(f"Bisq {node.name} did not write pairing QR file")
             # These are freshly generated private directories owned by runner.
-            # The QR may inherit a permissive umask, so tighten file mode.
+            # Refuse symlinks before tightening permissions from permissive umasks.
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise NodeError(f"Bisq {node.name} pairing QR path is not a regular file")
             path.chmod(0o600)
             ticket = read_pairing_file(path, node.api_port)
             credentials.append(pair_node(ticket, node.api_port, f"rtg_{node.name}"))

@@ -125,6 +125,11 @@ class Subscriptions(unittest.TestCase):
         for data in (
             f"bitcoin:{REGTEST_ADDR}?amount=0.01",
             f"bitcoin:{REGTEST_ADDR}?amount=0.001&amount=0.01",
+            f"bitcoin:{REGTEST_ADDR}?amount=0.000000001",
+            f"bitcoin:{REGTEST_ADDR}?amount=-0.001",
+            f"bitcoin:{REGTEST_ADDR}?amount=NaN",
+            f"bitcoin:{REGTEST_ADDR}?amount=1e100000000",
+            f"bitcoin:{REGTEST_ADDR}?malformed_no_equals",
             f"bitcoin:{REGTEST_ADDR}?lightning=lnbc1bad",
             "bc1qmainnetvalue12345678901234567890",
             "lnbc123456",
@@ -132,6 +137,50 @@ class Subscriptions(unittest.TestCase):
             with self.subTest(data=data):
                 with self.assertRaises(BisqStreamError):
                     payment_address(data, 100_000)
+
+    def test_removed_trade_properties_do_not_overwrite_active_state(self):
+        views = {
+            TRADE_ID: TradeObservation(
+                TRADE_ID, "BTC_CONFIRMED", 100_000, REGTEST_ADDR, True, 2
+            )
+        }
+        removed = json.dumps({
+            "type": "WebSocketEvent",
+            "topic": "TRADE_PROPERTIES",
+            "modificationType": "REMOVED",
+            "payload": json.dumps([{TRADE_ID: {"tradeState": "CANCELLED"}}]),
+        })
+        consume_message(views, removed, {}, TRADE_ID, 100_000)
+        self.assertEqual(views[TRADE_ID].state, "BTC_CONFIRMED")
+
+    def test_snapshot_rejects_unsafe_ws_urls_bool_sats_and_crlf_headers(self):
+        for ws_url in (
+            "ws://127.0.0.1/websocket",
+            "ws://127.0.0.1:0/websocket",
+            "ws://127.0.0.1:99999/websocket",
+            "ws://127.0.0.1:18600/websocket?token=1",
+            "ws://127.0.0.1:18600/websocket#frag",
+        ):
+            with self.subTest(ws_url=ws_url):
+                session = PairedSession("cid", "", "sid", ws_url)
+                with self.assertRaises(BisqStreamError):
+                    snapshot(session, TRADE_ID, 100_000)
+        good_session = PairedSession("cid", "", "sid", "ws://127.0.0.1:18600/websocket")
+        with self.assertRaises(BisqStreamError):
+            snapshot(good_session, TRADE_ID, True)
+        bad_header_session = PairedSession("cid\r\n", "", "sid", "ws://127.0.0.1:18600/websocket")
+        with self.assertRaises(BisqStreamError):
+            snapshot(bad_header_session, TRADE_ID, 100_000)
+
+    @patch("controlarena_adapter.bisq_pairing._post_local")
+    def test_pair_node_rejects_crlf_in_credentials(self, post):
+        post.return_value = {
+            "clientId": "client-1234567890",
+            "clientSecret": "hiddensecret123",
+            "sessionId": "session\r\ninjected",
+        }
+        with self.assertRaises(PairingError):
+            pair_node(decode_ticket(_qr_token(18600)), 18600, "rtg_alice")
 
     def test_subscription_envelopes_and_state_patch(self):
         views = {}

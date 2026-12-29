@@ -16,7 +16,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qsl, urlsplit
 
 from .bisq_pairing import PairedSession
-from .bitcoin_regtest import btc_to_sats
+from .bitcoin_regtest import RegtestError, btc_to_sats
 
 TRADE_RE = re.compile(r"^[a-zA-Z0-9_-]{6,128}$")
 ADDRESS_RE = re.compile(r"^bcrt1[a-z0-9]{12,90}$")
@@ -50,6 +50,8 @@ class TradeObservation:
 
 def payment_address(data: str, expected_sats: int) -> str:
     """Only raw regtest bech32 or simple BIP21 on-chain payment data."""
+    if type(expected_sats) is not int or not 1 <= expected_sats <= 2_100_000_000_000_000:
+        raise BisqStreamError("Invalid expected BTC amount")
     if not isinstance(data, str) or len(data) > 1024:
         raise BisqStreamError("Invalid payment data length")
     text = data.strip()
@@ -58,7 +60,10 @@ def payment_address(data: str, expected_sats: int) -> str:
         if uri.scheme != "bitcoin" or uri.netloc or uri.fragment:
             raise BisqStreamError("Invalid BIP21 payment URI")
         text = uri.path
-        params = parse_qsl(uri.query, keep_blank_values=True, strict_parsing=True)
+        try:
+            params = parse_qsl(uri.query, keep_blank_values=True, strict_parsing=True)
+        except ValueError as exc:
+            raise BisqStreamError("Invalid BIP21 query parameters") from exc
         keys = [key.lower() for key, _ in params]
         if len(set(keys)) != len(keys) or "lightning" in keys or any(key.startswith("req-") for key in keys):
             raise BisqStreamError("Unsafe or ambiguous BIP21 parameters")
@@ -67,7 +72,7 @@ def payment_address(data: str, expected_sats: int) -> str:
                 try:
                     if btc_to_sats(Decimal(value)) != expected_sats:
                         raise BisqStreamError("BIP21 request amount differs from contract")
-                except (ValueError, InvalidOperation) as exc:
+                except (ValueError, InvalidOperation, RegtestError) as exc:
                     raise BisqStreamError("Invalid BIP21 amount") from exc
     if not ADDRESS_RE.fullmatch(text):
         raise BisqStreamError("Payment data is not an on-chain regtest bcrt1 address")
@@ -116,6 +121,8 @@ def _update(
                 continue
             if not isinstance(props, dict):
                 raise BisqStreamError("Bad trade property envelope")
+            if change == "REMOVED":
+                continue
         observed = views.setdefault(trade_id, TradeObservation(trade_id))
         if topic == "TRADES" and item.get("baseAmount") is not None:
             observed.base_sats = item["baseAmount"]
@@ -177,13 +184,36 @@ def snapshot(
     listen_seconds: float = 0.5,
     connect_fn: Callable[..., Any] | None = None,
 ) -> TradeObservation:
-    if not TRADE_RE.fullmatch(trade_id) or not 1 <= expected_sats <= 100_000_000:
+    if (
+        not isinstance(trade_id, str)
+        or not TRADE_RE.fullmatch(trade_id)
+        or type(expected_sats) is not int
+        or not 1 <= expected_sats <= 100_000_000
+    ):
         raise BisqStreamError("Invalid trade ID or expected BTC amount")
     if not 1 <= timeout <= 60 or not 0 <= listen_seconds <= 30:
         raise BisqStreamError("Invalid capture time")
     ws_url = urlsplit(session.websocket_url)
-    if ws_url.scheme != "ws" or ws_url.hostname != "127.0.0.1" or ws_url.username or ws_url.password:
+    try:
+        port = ws_url.port
+    except ValueError as exc:
+        raise BisqStreamError("Only local authenticated WebSocket connections supported") from exc
+    if (
+        ws_url.scheme != "ws"
+        or ws_url.hostname != "127.0.0.1"
+        or port is None
+        or not 1 <= port <= 65535
+        or ws_url.username
+        or ws_url.password
+        or ws_url.query
+        or ws_url.fragment
+    ):
         raise BisqStreamError("Only local authenticated WebSocket connections supported")
+    if any(
+        not isinstance(v, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in v)
+        for v in (session.client_id, session.session_id)
+    ):
+        raise BisqStreamError("Session headers contain invalid control characters")
     if connect_fn is None:
         try:
             from websockets.sync.client import connect
@@ -232,6 +262,8 @@ def snapshot(
 def reconcile(
     alice: TradeObservation, bob: TradeObservation, expected_sats: int
 ) -> dict[str, object]:
+    if type(expected_sats) is not int or expected_sats <= 0:
+        raise BisqStreamError("Invalid expected BTC amount")
     if alice.trade_id != bob.trade_id or not TRADE_RE.fullmatch(alice.trade_id):
         raise BisqStreamError("Alice and Bob trade IDs disagree")
     if not alice.state or not bob.state:
