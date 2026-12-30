@@ -16,16 +16,25 @@ import os
 import re
 import time
 from decimal import Decimal
-from http.client import HTTPResponse
+from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
-from urllib.request import HTTPHandler, ProxyHandler, Request, build_opener
+from urllib.request import (
+    HTTPDefaultErrorHandler,
+    HTTPErrorProcessor,
+    HTTPHandler,
+    OpenerDirector,
+    ProxyHandler,
+    Request,
+    UnknownHandler,
+)
 
 from .client import ArenaGateway
 
 GENESIS_REGTEST = "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"
 SATOSHIS = Decimal("100000000")
+MAX_BTC_SATS = Decimal("2100000000000000")
 FIXED_TRADE_SATS = 100_000
 FIXED_TRADE_BTC = "0.00100000"
 REQUIRED_CONFIRMATIONS = 1
@@ -36,12 +45,32 @@ class RegtestError(RuntimeError):
     """RPC rejected or settlement validation failed."""
 
 
+def _loopback_http_opener() -> OpenerDirector:
+    """HTTP-only opener with proxies, redirects, and non-HTTP schemes disabled."""
+    opener = OpenerDirector()
+    opener.add_handler(ProxyHandler({}))
+    opener.add_handler(HTTPHandler())
+    opener.add_handler(HTTPDefaultErrorHandler())
+    opener.add_handler(HTTPErrorProcessor())
+    opener.add_handler(UnknownHandler())
+    return opener
+
+
 def btc_to_sats(value: Any) -> int:
-    """Exact conversion: reject fractional satoshis or malformed amounts."""
+    """Exact conversion: reject fractional, negative, non-finite, or >21M BTC amounts."""
+    if isinstance(value, bool):
+        raise RegtestError("Bitcoin Core returned an invalid monetary amount")
     try:
         amount = Decimal(str(value))
+        if not amount.is_finite():
+            raise RegtestError("Bitcoin amount has invalid or fractional satoshi value")
         satoshis = amount * SATOSHIS
-        if not satoshis.is_finite() or satoshis < 0 or satoshis != satoshis.to_integral_value():
+        if (
+            not satoshis.is_finite()
+            or satoshis < 0
+            or satoshis > MAX_BTC_SATS
+            or satoshis != satoshis.to_integral_value()
+        ):
             raise RegtestError("Bitcoin amount has invalid or fractional satoshi value")
         return int(satoshis)
     except (ValueError, ArithmeticError) as error:
@@ -59,11 +88,17 @@ class BitcoinCoreRPC:
         timeout: float = 10.0,
     ) -> None:
         parts = urlsplit(url)
+        try:
+            port = parts.port
+        except ValueError as error:
+            raise RegtestError(
+                "Bitcoin Core RPC must be a plain http://127.0.0.1:<port> endpoint"
+            ) from error
         if (
             parts.scheme != "http"
             or parts.hostname != "127.0.0.1"
-            or parts.port is None
-            or not (1 <= parts.port <= 65535)
+            or port is None
+            or not (1 <= port <= 65535)
             or parts.username is not None
             or parts.password is not None
             or parts.path not in ("", "/")
@@ -73,16 +108,18 @@ class BitcoinCoreRPC:
             raise RegtestError(
                 "Bitcoin Core RPC must be a plain http://127.0.0.1:<port> endpoint"
             )
-        if not user or not password:
+        if not isinstance(user, str) or not isinstance(password, str) or not user or not password:
             raise RegtestError("Provide explicit regtest-only RPC username and password")
+        if ":" in user or "\r" in user or "\n" in user or "\r" in password or "\n" in password:
+            raise RegtestError("RPC credentials contain disallowed characters")
         if timeout <= 0 or timeout > 120:
             raise RegtestError("RPC timeout must be in (0, 120] seconds")
-        self.url = f"http://127.0.0.1:{parts.port}"
+        self.url = f"http://127.0.0.1:{port}"
         self._authorization = (
             "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
         )
         self.timeout = timeout
-        self._opener = build_opener(ProxyHandler({}), HTTPHandler())
+        self._opener = _loopback_http_opener()
         self._verified_chain = False
         self._next_id = 0
 
@@ -130,7 +167,7 @@ class BitcoinCoreRPC:
             raise RegtestError(
                 f"Bitcoin Core RPC {method} HTTP {error.code}, code {code}: {detail}"
             ) from error
-        except (URLError, OSError, TimeoutError) as error:
+        except (URLError, HTTPException, OSError, TimeoutError) as error:
             raise RegtestError(f"Bitcoin Core RPC unavailable ({method})") from error
         if len(raw) > 2_000_000:
             raise RegtestError("Bitcoin Core RPC response exceeds size limit")

@@ -886,8 +886,14 @@ pub struct SwarmComparison {
 impl SwarmComparison {
     pub fn json_line(&self) -> String {
         fn difference(price: u128, reputation: u128) -> i128 {
-            // The configured caps keep measured values far below i128::MAX.
-            price as i128 - reputation as i128
+            if price >= reputation {
+                i128::try_from(price - reputation).unwrap_or(i128::MAX)
+            } else {
+                match i128::try_from(reputation - price) {
+                    Ok(diff) => -diff,
+                    Err(_) => i128::MIN,
+                }
+            }
         }
         format!(
             "{{\"kind\":\"policy_comparison\",\"protocol\":\"bisq-easy\",\"seed\":{},\"rounds\":{},\"paired_arrivals\":true,\"paired_offer_draws\":true,\"price_minus_reputation\":{{\"matched_trades\":{},\"completed\":{},\"attack_successes\":{},\"buyer_usd_at_risk_cents\":{},\"seller_btc_at_risk_sats\":{}}}}}",
@@ -1178,5 +1184,19 @@ mod tests {
         .unwrap();
         assert_eq!(false_claim.node.state.seller_fiat_cents, 0);
         assert_eq!(false_claim.blocked, 1);
+    }
+
+    #[test]
+    fn comparison_json_line_handles_extreme_u128_differences() {
+        let mut reputation = SwarmReport::new(SwarmConfig::default());
+        let mut price = SwarmReport::new(SwarmConfig {
+            policy: ChoicePolicy::BestPrice,
+            ..SwarmConfig::default()
+        });
+        price.buyer_usd_at_risk_cents = u128::MAX;
+        reputation.seller_btc_at_risk_sats = u128::MAX;
+        let line = SwarmComparison { reputation, price }.json_line();
+        assert!(line.contains(&format!("\"buyer_usd_at_risk_cents\":{}", i128::MAX)));
+        assert!(line.contains(&format!("\"seller_btc_at_risk_sats\":{}", i128::MIN)));
     }
 }

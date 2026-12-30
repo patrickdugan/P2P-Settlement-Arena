@@ -75,6 +75,69 @@ class SafeTransportTests(unittest.TestCase):
             btc_to_sats("-0.2")
         with self.assertRaises(RegtestError):
             btc_to_sats("NaN")
+        with self.assertRaises(RegtestError):
+            btc_to_sats("1e100000000")
+        with self.assertRaises(RegtestError):
+            btc_to_sats("21000000.00000001")
+        with self.assertRaises(RegtestError):
+            btc_to_sats(True)
+
+    def test_rpc_rejects_malformed_ports_and_disallowed_credentials(self):
+        for url in ("http://127.0.0.1:0", "http://127.0.0.1:99999", "http://127.0.0.1:abc"):
+            with self.subTest(url=url):
+                with self.assertRaises(RegtestError):
+                    BitcoinCoreRPC(url, user="regtest", password="pw")
+        for user, pw in (("bad:user", "pw"), ("user\r\n", "pw"), ("user", "pw\n")):
+            with self.subTest(user=user):
+                with self.assertRaises(RegtestError):
+                    BitcoinCoreRPC(user=user, password=pw)
+
+    def test_loopback_opener_blocks_redirects_and_non_http_schemes(self):
+        import http.server
+        import threading
+        from urllib.error import URLError
+
+        hits = []
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                hits.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/leaked")
+                self.end_headers()
+
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/leaked")
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                return
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), RedirectHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_port
+            rpc = BitcoinCoreRPC(f"http://127.0.0.1:{port}", user="regtest", password="pw")
+            with self.assertRaisesRegex(RegtestError, "HTTP 302"):
+                rpc.call("getblockchaininfo")
+            self.assertEqual(hits, ["/"])
+
+            hits.clear()
+            obs = BisqReadOnlyClient(
+                f"http://127.0.0.1:{port}", client_id="cid", session_id="sid"
+            )
+            with self.assertRaisesRegex(BisqReadError, "HTTP 302"):
+                obs.market_quotes()
+            self.assertEqual(hits, ["/api/v1/market-price/quotes"])
+
+            with self.assertRaises(URLError):
+                rpc._opener.open("file:///etc/passwd")
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 class FakeBitcoinCore:
@@ -270,6 +333,18 @@ class ObserverTests(unittest.TestCase):
         with patch.object(client, "_get", side_effect=AssertionError("network used")):
             with self.assertRaises(BisqReadError):
                 client.market_offers("../BTC")
+
+    def test_observer_rejects_bad_ports_crlf_headers_and_bool_page_size(self):
+        for url in ("http://127.0.0.1:0", "http://127.0.0.1:70000"):
+            with self.assertRaises(BisqReadError):
+                BisqReadOnlyClient(url)
+        with self.assertRaises(BisqReadError):
+            BisqReadOnlyClient(client_id="bad\r\nid", session_id="ok")
+        with self.assertRaises(BisqReadError):
+            BisqReadOnlyClient(client_id="ok", session_id="bad\nid")
+        client = BisqReadOnlyClient()
+        with self.assertRaises(BisqReadError):
+            client.closed_trades(page_size=True)
 
 
 if __name__ == "__main__":

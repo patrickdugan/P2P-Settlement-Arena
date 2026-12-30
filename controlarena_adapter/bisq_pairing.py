@@ -9,15 +9,19 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import stat
 import struct
 import time
 from dataclasses import dataclass, field
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPHandler, ProxyHandler, Request, build_opener
+from urllib.request import Request
+
+from .bitcoin_regtest import _loopback_http_opener
 
 UUID_RE = re.compile(r"^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$")
 
@@ -71,9 +75,15 @@ class PairingTicket:
     expires_ms: int
 
     def validate(self, expected_port: int) -> None:
+        if type(expected_port) is not int or not 1 <= expected_port <= 65535:
+            raise PairingError("Invalid expected pairing port")
         u = urlsplit(self.websocket_url)
+        try:
+            port = u.port
+        except ValueError as exc:
+            raise PairingError("Pairing QR points outside the expected local WebSocket") from exc
         if (u.scheme != "ws" or u.hostname != "127.0.0.1"
-                or u.port != expected_port or u.username or u.password
+                or port != expected_port or u.username or u.password
                 or u.query or u.fragment):
             raise PairingError("Pairing QR points outside the expected local WebSocket")
         if self.expires_ms <= int(time.time() * 1000):
@@ -133,14 +143,22 @@ def decode_ticket(token: str) -> PairingTicket:
 
 def read_pairing_file(path: Path, expected_port: int) -> PairingTicket:
     path = Path(path)
-    meta = path.lstat()
-    if not stat.S_ISREG(meta.st_mode) or meta.st_size > 65536:
+    lmeta = path.lstat()
+    if not stat.S_ISREG(lmeta.st_mode):
         raise PairingError("Pairing file must be a small, regular local file")
-    if meta.st_mode & 0o077:
-        raise PairingError("Pairing QR file must have private 0600 permissions")
-    # Upstream appends a Unicode block-character QR rendering after line one.
-    # Read the secret Base64 header as raw bytes, avoiding decoding the artwork.
-    with path.open("rb") as stream:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise PairingError("Pairing file must be a small, regular local file") from exc
+    with os.fdopen(fd, "rb") as stream:
+        meta = os.fstat(stream.fileno())
+        if not stat.S_ISREG(meta.st_mode) or meta.st_size > 65536:
+            raise PairingError("Pairing file must be a small, regular local file")
+        if meta.st_mode & 0o077:
+            raise PairingError("Pairing QR file must have private 0600 permissions")
+        # Upstream appends a Unicode block-character QR rendering after line one.
+        # Read the secret Base64 header as raw bytes, avoiding decoding the artwork.
         encoded = stream.readline(6001).strip()
     if not encoded or len(encoded) > 6000:
         raise PairingError("Pairing QR token is empty or too long")
@@ -154,7 +172,7 @@ def read_pairing_file(path: Path, expected_port: int) -> PairingTicket:
 
 
 def _post_local(port: int, endpoint: str, request_body: dict[str, object]) -> dict:
-    if not 1 <= port <= 65535 or endpoint not in ("pairing", "session"):
+    if type(port) is not int or not 1 <= port <= 65535 or endpoint not in ("pairing", "session"):
         raise PairingError("Invalid local pairing target")
     url = f"http://127.0.0.1:{port}/api/v1/access/{endpoint}"
     req = Request(
@@ -163,13 +181,13 @@ def _post_local(port: int, endpoint: str, request_body: dict[str, object]) -> di
         data=json.dumps(request_body).encode(),
         headers={"Accept": "application/json", "Content-Type": "application/json"},
     )
-    opener = build_opener(ProxyHandler({}), HTTPHandler())
+    opener = _loopback_http_opener()
     try:
         with opener.open(req, timeout=5) as response:
             raw = response.read(8193)
     except HTTPError as exc:
         raise PairingError(f"Local Bisq {endpoint} returned HTTP {exc.code}") from exc
-    except (URLError, OSError) as exc:
+    except (URLError, HTTPException, OSError) as exc:
         raise PairingError("Local Bisq access service unavailable") from exc
     if len(raw) > 8192:
         raise PairingError("Oversized Bisq pairing response")
@@ -192,7 +210,12 @@ def pair_node(ticket: PairingTicket, port: int, client_name: str) -> PairedSessi
         "clientName": client_name,
     })
     values = [data.get(key) for key in ("clientId", "clientSecret", "sessionId")]
-    if any(not isinstance(v, str) or len(v) < 8 for v in values):
+    if any(
+        not isinstance(v, str)
+        or len(v) < 8
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in v)
+        for v in values
+    ):
         raise PairingError("Bisq pairing response missing credentials")
     # Bisq2's pairing QR advertises the origin; the pinned upstream
     # HttpServerBootstrapService registers the socket at /websocket.
